@@ -17,7 +17,6 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
-import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
@@ -33,7 +32,12 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import org.json.JSONArray;
+import org.json.JSONObject;
 
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.ZoneId;
@@ -48,8 +52,11 @@ import java.util.regex.Pattern;
 public class MainActivity extends Activity {
     public static final String ACTION_REFRESH_NOW = "com.rood.fastbuy.REFRESH_NOW";
 
-    private static final Pattern URL_PATTERN = Pattern.compile("https?://[^\\s]+", Pattern.CASE_INSENSITIVE);
+    private static final Pattern URL_PATTERN =
+            Pattern.compile("https?://[^\\s]+", Pattern.CASE_INSENSITIVE);
     private static final int MAX_RECENTS = 10;
+    private static final String REMOTE_PRESET_URL =
+            "https://raw.githubusercontent.com/nape9999/shopee-auto-cloud/fast-assist-v2/android-fastbuy/preset.json";
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private SharedPreferences prefs;
@@ -60,6 +67,7 @@ public class MainActivity extends Activity {
     private LinearLayout recentBox;
     private BroadcastReceiver refreshReceiver;
     private boolean receiverRegistered = false;
+    private boolean explicitIncoming = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -69,8 +77,13 @@ public class MainActivity extends Activity {
         buildUi();
         handleIncomingIntent(getIntent());
 
+        if (!explicitIncoming) {
+            handler.postDelayed(() -> syncRemotePreset(false), 650L);
+        }
+
         if (Build.VERSION.SDK_INT >= 33
-                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 5);
         }
     }
@@ -101,6 +114,7 @@ public class MainActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        explicitIncoming = false;
         handleIncomingIntent(intent);
     }
 
@@ -130,7 +144,7 @@ public class MainActivity extends Activity {
         root.addView(title);
 
         TextView sub = new TextView(this);
-        sub.setText("v4 Quick Capture • แชร์เข้า F • วางลิงก์อัตโนมัติ • ดูสินค้าในแอป");
+        sub.setText("v4.1 Chat Sync • ส่งลิงก์ให้แชท แล้ว F รับค่าให้เอง");
         sub.setTextSize(14);
         sub.setTextColor(Color.DKGRAY);
         sub.setPadding(0, 0, 0, dp(12));
@@ -144,13 +158,26 @@ public class MainActivity extends Activity {
         root.addView(status);
 
         TextView hint = new TextView(this);
-        hint.setText("เร็วสุด: จากหน้าสินค้า กด แชร์ → F แล้วลิงก์จะเข้ามาและเปิดดูให้เอง\nหรือกดคัดลอกลิงก์ แล้วกลับเข้า F — ระบบจะวางให้อัตโนมัติ");
+        hint.setText(
+                "สะดวกสุด: ส่งลิงก์สินค้าให้ผมในแชท → ผมอัปเดต Preset → เปิด F แล้วกด “ซิงก์ค่าจากแชท”\n"
+                        + "หรือใช้ แชร์ → F / คัดลอกลิงก์แล้วกลับเข้า F ได้เหมือนเดิม");
         hint.setTextSize(14);
         hint.setTextColor(Color.DKGRAY);
         hint.setPadding(0, dp(14), 0, dp(4));
         root.addView(hint);
 
-        urlField = field(root, "ลิงก์สินค้าล่าสุด", "product_url", "", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        Button syncChat = button("ซิงก์ค่าจากแชท");
+        syncChat.setTextColor(Color.WHITE);
+        syncChat.setBackgroundColor(Color.rgb(45, 125, 245));
+        syncChat.setOnClickListener(v -> syncRemotePreset(true));
+        root.addView(syncChat);
+
+        urlField = field(
+                root,
+                "ลิงก์สินค้าล่าสุด",
+                "product_url",
+                "",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
 
         Button clipboard = button("รับลิงก์จากคลิปบอร์ดตอนนี้");
         clipboard.setOnClickListener(v -> {
@@ -162,7 +189,11 @@ public class MainActivity extends Activity {
 
         LinearLayout actionRow = new LinearLayout(this);
         actionRow.setOrientation(LinearLayout.HORIZONTAL);
-        root.addView(actionRow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(
+                actionRow,
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT));
 
         Button preview = button("ดูใน F");
         preview.setOnClickListener(v -> loadCurrentPreview());
@@ -174,7 +205,11 @@ public class MainActivity extends Activity {
 
         LinearLayout refreshRow = new LinearLayout(this);
         refreshRow.setOrientation(LinearLayout.HORIZONTAL);
-        root.addView(refreshRow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(
+                refreshRow,
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT));
 
         Button reload = button("รีเฟรชราคาใน F");
         reload.setOnClickListener(v -> refreshPreviewBurst());
@@ -198,21 +233,34 @@ public class MainActivity extends Activity {
 
         webView = new WebView(this);
         configureWebView(webView);
-        LinearLayout.LayoutParams webLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(500));
+        LinearLayout.LayoutParams webLp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(500));
         root.addView(webView, webLp);
 
         TextView webNote = new TextView(this);
-        webNote.setText("หมายเหตุ: โปรบางรายการเป็น App-only จึงอาจไม่แสดงราคา/ปุ่มเหมือนในแอปต้นทาง ใช้ปุ่ม “เปิดในแอปต้นทาง” เมื่อต้องการหน้าจริง");
+        webNote.setText(
+                "หมายเหตุ: โปรบางรายการเป็น App-only จึงอาจไม่แสดงราคา/ปุ่มเหมือนในแอปต้นทาง "
+                        + "ใช้ปุ่ม “เปิดในแอปต้นทาง” เมื่อต้องการหน้าจริง");
         webNote.setTextSize(12);
         webNote.setTextColor(Color.GRAY);
         webNote.setPadding(0, dp(8), 0, dp(8));
         root.addView(webNote);
 
-        timeField = field(root, "เวลารีเฟรช HH:mm:ss", "target_time", "00:00:00", InputType.TYPE_CLASS_DATETIME);
+        timeField = field(
+                root,
+                "เวลารีเฟรช HH:mm:ss",
+                "target_time",
+                "00:00:00",
+                InputType.TYPE_CLASS_DATETIME);
 
         LinearLayout timerRow = new LinearLayout(this);
         timerRow.setOrientation(LinearLayout.HORIZONTAL);
-        root.addView(timerRow, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(
+                timerRow,
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT));
 
         Button arm = button("ARM รีเฟรช");
         arm.setTextColor(Color.WHITE);
@@ -232,11 +280,17 @@ public class MainActivity extends Activity {
 
         recentBox = new LinearLayout(this);
         recentBox.setOrientation(LinearLayout.VERTICAL);
-        root.addView(recentBox, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(
+                recentBox,
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT));
         renderRecents();
 
         TextView privacy = new TextView(this);
-        privacy.setText("F v4 ไม่ใช้ Accessibility และไม่อ่านหน้าจอแอปอื่น คลิปบอร์ดจะถูกตรวจเฉพาะตอนที่ F เปิดอยู่ด้านหน้าเท่านั้น");
+        privacy.setText(
+                "F v4.1 ไม่ใช้ Accessibility และไม่อ่านหน้าจอแอปอื่น "
+                        + "การซิงก์จากแชทจะดาวน์โหลดเฉพาะ Preset สินค้า/เวลาจากไฟล์ JSON");
         privacy.setTextSize(12);
         privacy.setTextColor(Color.GRAY);
         privacy.setPadding(0, dp(18), 0, 0);
@@ -262,17 +316,20 @@ public class MainActivity extends Activity {
 
         view.setWebViewClient(new WebViewClient() {
             @Override
-            public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest request) {
+            public boolean shouldOverrideUrlLoading(
+                    WebView v, WebResourceRequest request) {
                 Uri u = request.getUrl();
                 String scheme = u.getScheme();
-                return !("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme));
+                return !("http".equalsIgnoreCase(scheme)
+                        || "https".equalsIgnoreCase(scheme));
             }
 
             @Override
             public boolean shouldOverrideUrlLoading(WebView v, String url) {
                 Uri u = Uri.parse(url);
                 String scheme = u.getScheme();
-                return !("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme));
+                return !("http".equalsIgnoreCase(scheme)
+                        || "https".equalsIgnoreCase(scheme));
             }
         });
     }
@@ -281,15 +338,130 @@ public class MainActivity extends Activity {
         if (intent == null) return;
 
         String candidate = null;
-        if (Intent.ACTION_SEND.equals(intent.getAction()) && "text/plain".equals(intent.getType())) {
+        String incomingTime = null;
+        String incomingNote = null;
+
+        if (Intent.ACTION_SEND.equals(intent.getAction())
+                && "text/plain".equals(intent.getType())) {
             CharSequence shared = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
             if (shared != null) candidate = extractSupportedUrl(shared.toString());
-        } else if (Intent.ACTION_VIEW.equals(intent.getAction()) && intent.getData() != null) {
-            candidate = extractSupportedUrl(intent.getData().toString());
+
+        } else if (Intent.ACTION_VIEW.equals(intent.getAction())
+                && intent.getData() != null) {
+            Uri data = intent.getData();
+
+            if ("fquick".equalsIgnoreCase(data.getScheme())
+                    && "add".equalsIgnoreCase(data.getHost())) {
+                candidate = data.getQueryParameter("url");
+                incomingTime = data.getQueryParameter("time");
+                incomingNote = data.getQueryParameter("note");
+            } else {
+                candidate = extractSupportedUrl(data.toString());
+            }
         }
 
-        if (candidate != null) {
-            acceptUrl(candidate, "รับจากการแชร์แล้ว", true);
+        if (candidate != null && isSupportedShoppingUrl(candidate)) {
+            explicitIncoming = true;
+            acceptUrl(candidate, "รับสินค้าพร้อมใช้แล้ว", true);
+
+            if (isValidTime(incomingTime)) {
+                timeField.setText(incomingTime);
+                prefs.edit().putString("target_time", incomingTime).apply();
+            }
+
+            if (incomingNote != null && !incomingNote.trim().isEmpty()) {
+                status.setText("พร้อม • " + incomingNote.trim());
+            }
+        }
+    }
+
+    private void syncRemotePreset(boolean force) {
+        status.setText("กำลังซิงก์ค่าจากแชท…");
+
+        new Thread(() -> {
+            HttpURLConnection connection = null;
+            try {
+                URL url = new URL(REMOTE_PRESET_URL + "?t=" + System.currentTimeMillis());
+                connection = (HttpURLConnection) url.openConnection();
+                connection.setConnectTimeout(3500);
+                connection.setReadTimeout(3500);
+                connection.setRequestMethod("GET");
+                connection.setRequestProperty("Accept", "application/json");
+                connection.setRequestProperty("Cache-Control", "no-cache");
+
+                int code = connection.getResponseCode();
+                if (code != 200) {
+                    throw new IllegalStateException("HTTP " + code);
+                }
+
+                BufferedReader reader =
+                        new BufferedReader(
+                                new InputStreamReader(
+                                        connection.getInputStream(), "UTF-8"));
+                StringBuilder body = new StringBuilder();
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    body.append(line);
+                }
+                reader.close();
+
+                JSONObject json = new JSONObject(body.toString());
+                String revision = json.optString("revision", "");
+                String productUrl = json.optString("product_url", "");
+                String targetTime = json.optString("target_time", "00:00:00");
+                String note = json.optString("note", "Preset จากแชท");
+
+                String lastRevision =
+                        prefs.getString("last_remote_revision", "");
+
+                if (!force && !revision.isEmpty()
+                        && revision.equals(lastRevision)) {
+                    runOnUiThread(() ->
+                            status.setText("พร้อม • ใช้ Preset ล่าสุดจากแชทอยู่แล้ว"));
+                    return;
+                }
+
+                if (!isSupportedShoppingUrl(productUrl)) {
+                    throw new IllegalStateException("Preset ไม่มีลิงก์ที่รองรับ");
+                }
+
+                runOnUiThread(() -> {
+                    acceptUrl(
+                            productUrl,
+                            "ซิงก์จากแชทแล้ว • " + note,
+                            true);
+
+                    if (isValidTime(targetTime)) {
+                        timeField.setText(targetTime);
+                        prefs.edit()
+                                .putString("target_time", targetTime)
+                                .apply();
+                    }
+
+                    prefs.edit()
+                            .putString("last_remote_revision", revision)
+                            .apply();
+                });
+
+            } catch (Exception e) {
+                runOnUiThread(() ->
+                        status.setText(
+                                "ซิงก์จากแชทไม่สำเร็จ • ยังใช้แชร์/คลิปบอร์ดได้"));
+            } finally {
+                if (connection != null) connection.disconnect();
+            }
+        }).start();
+    }
+
+    private boolean isValidTime(String value) {
+        if (value == null) return false;
+        try {
+            LocalTime.parse(
+                    value.trim(),
+                    DateTimeFormatter.ofPattern("HH:mm:ss"));
+            return true;
+        } catch (Exception e) {
+            return false;
         }
     }
 
@@ -299,12 +471,15 @@ public class MainActivity extends Activity {
 
     private boolean captureFromClipboard(boolean forceMessage) {
         try {
-            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            ClipboardManager cm =
+                    (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
             if (cm == null || !cm.hasPrimaryClip()) return false;
+
             ClipData clip = cm.getPrimaryClip();
             if (clip == null || clip.getItemCount() == 0) return false;
 
-            CharSequence text = clip.getItemAt(0).coerceToText(this);
+            CharSequence text =
+                    clip.getItemAt(0).coerceToText(this);
             if (text == null) return false;
 
             String found = extractSupportedUrl(text.toString());
@@ -312,12 +487,19 @@ public class MainActivity extends Activity {
 
             String current = urlField.getText().toString().trim();
             if (found.equals(current)) {
-                if (forceMessage) status.setText("ลิงก์ในคลิปบอร์ดเป็นสินค้าปัจจุบันอยู่แล้ว");
+                if (forceMessage) {
+                    status.setText(
+                            "ลิงก์ในคลิปบอร์ดเป็นสินค้าปัจจุบันอยู่แล้ว");
+                }
                 return true;
             }
 
-            acceptUrl(found, "พบลิงก์จากคลิปบอร์ด • วางให้อัตโนมัติแล้ว", true);
+            acceptUrl(
+                    found,
+                    "พบลิงก์จากคลิปบอร์ด • วางให้อัตโนมัติแล้ว",
+                    true);
             return true;
+
         } catch (Exception ignored) {
             return false;
         }
@@ -326,6 +508,7 @@ public class MainActivity extends Activity {
     private String extractSupportedUrl(String text) {
         if (text == null) return null;
         Matcher matcher = URL_PATTERN.matcher(text);
+
         while (matcher.find()) {
             String candidate = cleanUrl(matcher.group());
             if (isSupportedShoppingUrl(candidate)) return candidate;
@@ -336,9 +519,17 @@ public class MainActivity extends Activity {
     private String cleanUrl(String raw) {
         if (raw == null) return "";
         String s = raw.trim();
+
         while (!s.isEmpty()) {
             char c = s.charAt(s.length() - 1);
-            if (c == '.' || c == ',' || c == ')' || c == ']' || c == '}' || c == '>' || c == '"' || c == '\'') {
+            if (c == '.'
+                    || c == ','
+                    || c == ')'
+                    || c == ']'
+                    || c == '}'
+                    || c == '>'
+                    || c == '"'
+                    || c == '\'') {
                 s = s.substring(0, s.length() - 1);
             } else {
                 break;
@@ -352,28 +543,41 @@ public class MainActivity extends Activity {
             Uri uri = Uri.parse(raw);
             String host = uri.getHost();
             if (host == null) return false;
+
             host = host.toLowerCase(Locale.ROOT);
-            return host.contains("shopee") || host.equals("shp.ee") || host.endsWith(".shp.ee");
+            return host.contains("shopee")
+                    || host.equals("shp.ee")
+                    || host.endsWith(".shp.ee");
+
         } catch (Exception e) {
             return false;
         }
     }
 
-    private void acceptUrl(String url, String message, boolean autoPreview) {
+    private void acceptUrl(
+            String url,
+            String message,
+            boolean autoPreview) {
+
         urlField.setText(url);
         prefs.edit().putString("product_url", url).apply();
         addRecent(url);
         renderRecents();
         status.setText(message);
-        if (autoPreview) handler.postDelayed(this::loadCurrentPreview, 120L);
+
+        if (autoPreview) {
+            handler.postDelayed(this::loadCurrentPreview, 120L);
+        }
     }
 
     private void loadCurrentPreview() {
         String url = urlField.getText().toString().trim();
+
         if (!isSupportedShoppingUrl(url)) {
             toast("ยังไม่มีลิงก์สินค้าที่รองรับ");
             return;
         }
+
         prefs.edit().putString("product_url", url).apply();
         addRecent(url);
         renderRecents();
@@ -383,41 +587,52 @@ public class MainActivity extends Activity {
 
     private void refreshPreviewBurst() {
         String url = urlField.getText().toString().trim();
+
         if (!isSupportedShoppingUrl(url)) {
             status.setText("ยังไม่มีสินค้าสำหรับรีเฟรช");
             return;
         }
-        if (webView.getUrl() == null || "about:blank".equals(webView.getUrl())) {
+
+        if (webView.getUrl() == null
+                || "about:blank".equals(webView.getUrl())) {
             webView.loadUrl(url);
         } else {
             webView.reload();
         }
+
         handler.postDelayed(() -> {
             if (webView != null) webView.reload();
         }, 350L);
+
         handler.postDelayed(() -> {
             if (webView != null) webView.reload();
         }, 700L);
+
         status.setText("รีเฟรชราคาใน F 3 จังหวะ");
     }
 
     private void openCurrentInSourceApp() {
         String url = urlField.getText().toString().trim();
+
         if (!isSupportedShoppingUrl(url)) {
             toast("ยังไม่มีลิงก์สินค้า");
             return;
         }
+
         prefs.edit().putString("product_url", url).apply();
         addRecent(url);
         renderRecents();
 
         try {
-            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            Intent intent =
+                    new Intent(Intent.ACTION_VIEW, Uri.parse(url));
             intent.setPackage("com.shopee.th");
             startActivity(intent);
+
         } catch (Exception e) {
             try {
-                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                startActivity(
+                        new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
             } catch (Exception ignored) {
                 toast("เปิดลิงก์ไม่สำเร็จ");
             }
@@ -427,65 +642,111 @@ public class MainActivity extends Activity {
     private void armRefreshTimer() {
         try {
             String url = urlField.getText().toString().trim();
+
             if (!isSupportedShoppingUrl(url)) {
                 toast("ใส่หรือแชร์ลิงก์สินค้าก่อน");
                 return;
             }
 
-            LocalTime time = LocalTime.parse(
-                    timeField.getText().toString().trim(),
-                    DateTimeFormatter.ofPattern("HH:mm:ss"));
+            LocalTime time =
+                    LocalTime.parse(
+                            timeField.getText().toString().trim(),
+                            DateTimeFormatter.ofPattern("HH:mm:ss"));
+
             ZoneId zone = ZoneId.systemDefault();
             ZonedDateTime now = ZonedDateTime.now(zone);
-            ZonedDateTime target = ZonedDateTime.of(LocalDate.now(zone), time, zone);
-            if (!target.isAfter(now)) target = target.plusDays(1);
+            ZonedDateTime target =
+                    ZonedDateTime.of(
+                            LocalDate.now(zone),
+                            time,
+                            zone);
+
+            if (!target.isAfter(now)) {
+                target = target.plusDays(1);
+            }
 
             prefs.edit()
                     .putString("product_url", url)
-                    .putString("target_time", timeField.getText().toString().trim())
+                    .putString(
+                            "target_time",
+                            timeField.getText().toString().trim())
                     .apply();
 
-            Intent intent = new Intent(this, AssistTimerService.class).setAction(AssistTimerService.ACTION_ARM);
-            intent.putExtra("target_ms", target.toInstant().toEpochMilli());
+            Intent intent =
+                    new Intent(this, AssistTimerService.class)
+                            .setAction(AssistTimerService.ACTION_ARM);
+
+            intent.putExtra(
+                    "target_ms",
+                    target.toInstant().toEpochMilli());
+
             intent.putExtra("product_url", url);
             startForegroundCompat(intent);
-            status.setText("ARM แล้ว • " + target.format(DateTimeFormatter.ofPattern("dd/MM HH:mm:ss")));
+
+            status.setText(
+                    "ARM แล้ว • "
+                            + target.format(
+                                    DateTimeFormatter.ofPattern(
+                                            "dd/MM HH:mm:ss")));
+
         } catch (Exception e) {
             toast("เวลาไม่ถูกต้อง ใช้ HH:mm:ss เช่น 00:00:00");
         }
     }
 
     private void stopTimer() {
-        Intent intent = new Intent(this, AssistTimerService.class).setAction(AssistTimerService.ACTION_STOP);
+        Intent intent =
+                new Intent(this, AssistTimerService.class)
+                        .setAction(AssistTimerService.ACTION_STOP);
+
         startForegroundCompat(intent);
         status.setText("หยุดเวลาแล้ว");
     }
 
     private void registerRefreshReceiver() {
         if (receiverRegistered) return;
-        refreshReceiver = new BroadcastReceiver() {
-            @Override
-            public void onReceive(Context context, Intent intent) {
-                if (intent != null && ACTION_REFRESH_NOW.equals(intent.getAction())) {
-                    refreshPreviewBurst();
-                }
-            }
-        };
-        IntentFilter filter = new IntentFilter(ACTION_REFRESH_NOW);
+
+        refreshReceiver =
+                new BroadcastReceiver() {
+                    @Override
+                    public void onReceive(
+                            Context context,
+                            Intent intent) {
+
+                        if (intent != null
+                                && ACTION_REFRESH_NOW.equals(
+                                        intent.getAction())) {
+                            refreshPreviewBurst();
+                        }
+                    }
+                };
+
+        IntentFilter filter =
+                new IntentFilter(ACTION_REFRESH_NOW);
+
         if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(refreshReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            registerReceiver(
+                    refreshReceiver,
+                    filter,
+                    Context.RECEIVER_NOT_EXPORTED);
         } else {
             registerReceiver(refreshReceiver, filter);
         }
+
         receiverRegistered = true;
     }
 
     private void unregisterRefreshReceiver() {
-        if (!receiverRegistered || refreshReceiver == null) return;
+        if (!receiverRegistered
+                || refreshReceiver == null) {
+            return;
+        }
+
         try {
             unregisterReceiver(refreshReceiver);
         } catch (Exception ignored) {
         }
+
         receiverRegistered = false;
     }
 
@@ -493,37 +754,65 @@ public class MainActivity extends Activity {
         List<String> urls = readRecents();
         urls.remove(url);
         urls.add(0, url);
-        while (urls.size() > MAX_RECENTS) urls.remove(urls.size() - 1);
+
+        while (urls.size() > MAX_RECENTS) {
+            urls.remove(urls.size() - 1);
+        }
+
         writeRecents(urls);
     }
 
     private List<String> readRecents() {
         List<String> out = new ArrayList<>();
+
         try {
-            JSONArray array = new JSONArray(prefs.getString("recent_urls", "[]"));
-            for (int i = 0; i < array.length(); i++) {
-                String value = array.optString(i, "");
-                if (!value.isEmpty()) out.add(value);
+            JSONArray array =
+                    new JSONArray(
+                            prefs.getString(
+                                    "recent_urls",
+                                    "[]"));
+
+            for (int i = 0;
+                    i < array.length();
+                    i++) {
+
+                String value =
+                        array.optString(i, "");
+
+                if (!value.isEmpty()) {
+                    out.add(value);
+                }
             }
+
         } catch (Exception ignored) {
         }
+
         return out;
     }
 
     private void writeRecents(List<String> urls) {
         JSONArray array = new JSONArray();
-        for (String url : urls) array.put(url);
-        prefs.edit().putString("recent_urls", array.toString()).apply();
+        for (String url : urls) {
+            array.put(url);
+        }
+
+        prefs.edit()
+                .putString(
+                        "recent_urls",
+                        array.toString())
+                .apply();
     }
 
     private void renderRecents() {
         if (recentBox == null) return;
+
         recentBox.removeAllViews();
         List<String> urls = readRecents();
 
         if (urls.isEmpty()) {
             TextView empty = new TextView(this);
-            empty.setText("ยังไม่มีสินค้า • แชร์สินค้ามาที่ F ได้เลย");
+            empty.setText(
+                    "ยังไม่มีสินค้า • ส่งลิงก์ให้แชทหรือแชร์มาที่ F ได้เลย");
             empty.setTextColor(Color.GRAY);
             empty.setTextSize(13);
             recentBox.addView(empty);
@@ -532,8 +821,18 @@ public class MainActivity extends Activity {
 
         int index = 1;
         for (String url : urls) {
-            Button b = button(index + ") " + shortDisplay(url));
-            b.setOnClickListener(v -> acceptUrl(url, "เลือกสินค้าจากประวัติแล้ว", true));
+            Button b =
+                    button(
+                            index
+                                    + ") "
+                                    + shortDisplay(url));
+
+            b.setOnClickListener(v ->
+                    acceptUrl(
+                            url,
+                            "เลือกสินค้าจากประวัติแล้ว",
+                            true));
+
             recentBox.addView(b);
             index++;
         }
@@ -542,16 +841,37 @@ public class MainActivity extends Activity {
     private String shortDisplay(String url) {
         try {
             Uri uri = Uri.parse(url);
-            String host = uri.getHost() == null ? "สินค้า" : uri.getHost();
-            String path = uri.getPath() == null ? "" : uri.getPath();
+
+            String host =
+                    uri.getHost() == null
+                            ? "สินค้า"
+                            : uri.getHost();
+
+            String path =
+                    uri.getPath() == null
+                            ? ""
+                            : uri.getPath();
+
             String text = host + path;
-            return text.length() > 48 ? text.substring(0, 45) + "…" : text;
+
+            return text.length() > 48
+                    ? text.substring(0, 45) + "…"
+                    : text;
+
         } catch (Exception e) {
-            return url.length() > 48 ? url.substring(0, 45) + "…" : url;
+            return url.length() > 48
+                    ? url.substring(0, 45) + "…"
+                    : url;
         }
     }
 
-    private EditText field(LinearLayout root, String label, String key, String def, int inputType) {
+    private EditText field(
+            LinearLayout root,
+            String label,
+            String key,
+            String def,
+            int inputType) {
+
         TextView l = new TextView(this);
         l.setText(label);
         l.setTextSize(14);
@@ -562,7 +882,13 @@ public class MainActivity extends Activity {
         e.setSingleLine(true);
         e.setInputType(inputType);
         e.setText(prefs.getString(key, def));
-        root.addView(e, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        root.addView(
+                e,
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT));
+
         return e;
     }
 
@@ -571,28 +897,49 @@ public class MainActivity extends Activity {
         b.setText(text);
         b.setAllCaps(false);
         b.setTextSize(14);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+
+        LinearLayout.LayoutParams lp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+
         lp.setMargins(0, dp(8), 0, 0);
         b.setLayoutParams(lp);
         return b;
     }
 
     private LinearLayout.LayoutParams rowWeight() {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        LinearLayout.LayoutParams lp =
+                new LinearLayout.LayoutParams(
+                        0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        1f);
+
         lp.setMargins(dp(3), dp(6), dp(3), 0);
         return lp;
     }
 
     private int dp(int value) {
-        return Math.round(value * getResources().getDisplayMetrics().density);
+        return Math.round(
+                value
+                        * getResources()
+                                .getDisplayMetrics()
+                                .density);
     }
 
     private void startForegroundCompat(Intent intent) {
-        if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent);
-        else startService(intent);
+        if (Build.VERSION.SDK_INT >= 26) {
+            startForegroundService(intent);
+        } else {
+            startService(intent);
+        }
     }
 
     private void toast(String text) {
-        Toast.makeText(this, text, Toast.LENGTH_LONG).show();
+        Toast.makeText(
+                        this,
+                        text,
+                        Toast.LENGTH_LONG)
+                .show();
     }
 }
